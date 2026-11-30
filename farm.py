@@ -36,14 +36,14 @@ def build_farm_text(chat_id: int, user_id: int) -> str:
 
         info = CROPS.get(crop)
         if info is None:
-            lines.append(f"Грядка {plot_number}: неизвестная культура ⚠️")
+            lines.append(f"Грядка {plot_number}: неизвестная культура! ")
             continue
 
         elapsed = int(time.time()) - planted_at
         left = info["time"] - elapsed
 
         if left <= 0:
-            lines.append(f"Грядка {plot_number}: {info['emoji']} {crop} — готово к сбору! ✅")
+            lines.append(f"Грядка {plot_number}: {info['emoji']} {crop} — готово к сбору!")
         else:
             lines.append(f"Грядка {plot_number}: {info['emoji']} {crop} — созреет через {format_time_left(left)}")
 

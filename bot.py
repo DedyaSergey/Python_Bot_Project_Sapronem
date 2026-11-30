@@ -6,8 +6,10 @@ import html
 import json
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.exceptions import TelegramNetworkError
 from aiogram.filters import Command, CommandStart
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, LabeledPrice
+from aiogram.types import FSInputFile, InlineKeyboardMarkup, InlineKeyboardButton, LabeledPrice
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 import os
@@ -16,17 +18,43 @@ import rp
 import rights
 import farm
 import top
+from config import ADMIN_IDS as ADMIN_IDS_RAW, DEV_IDS as DEV_IDS_RAW, PROXY, TOKEN
 
 # Логи ошибок будут видны во вкладке "Deployments -> Logs" на Railway.
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("bot")
 
-TOKEN = os.getenv("TOKEN")
-bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+# Заглушка нужна только чтобы модуль импортировался до заполнения config.py;
+# реальная проверка делается в main().
+session = AiohttpSession(proxy=PROXY) if PROXY else None
+bot = Bot(
+    token=TOKEN or "0:invalid_token",
+    session=session,
+    default=DefaultBotProperties(parse_mode="HTML"),
+)
 dp = Dispatcher()
 
-DICE_COOLDOWN = {}
 PROPOSED_MARRIAGES = {}
+
+# Короткие кулдауны живут в памяти: после рестарта они сбрасываются,
+# а дневные лимиты доходов хранятся в БД (см. database.minigame_claim).
+RATE_LIMITS = {}
+
+
+def rate_limit(key: str, user_id: int, chat_id: int, seconds: int) -> int:
+    """Возвращает 0, если можно выполнять действие, иначе секунды ожидания."""
+    now = time.time()
+    bucket = (key, chat_id, user_id)
+    last = RATE_LIMITS.get(bucket, 0)
+    left = int(seconds - (now - last) + 0.999)
+    if left > 0:
+        return left
+    RATE_LIMITS[bucket] = now
+    if len(RATE_LIMITS) > 5000:
+        for old_key, ts in list(RATE_LIMITS.items()):
+            if now - ts > 86400:
+                RATE_LIMITS.pop(old_key, None)
+    return 0
 
 RARITY_INFO = {
     1: ("⚪", "Обычная"),
@@ -63,16 +91,18 @@ AWARD_DEFS = [
     (5, "🌠 Герой сезона", "Особая награда от администрации"),
 ]
 
-# ID владельца/админов задаётся в Railway Variables:
-# ADMIN_IDS=123456789,987654321
-def load_admin_ids():
-    raw = os.getenv("ADMIN_IDS", "")
+# ID владельца/админов и разработчиков задаются в config.py:
+# ADMIN_IDS = "123456789,987654321"
+def parse_ids(raw):
     result = set()
-    for value in raw.replace(";", ",").split(","):
+    for value in str(raw).replace(";", ",").split(","):
         value = value.strip()
         if value.isdigit():
             result.add(int(value))
     return result
+
+def load_admin_ids():
+    return parse_ids(ADMIN_IDS_RAW)
 
 ADMIN_IDS = load_admin_ids()
 
@@ -80,13 +110,7 @@ def is_owner(user_id: int) -> bool:
     return user_id in ADMIN_IDS
 
 def load_dev_ids():
-    raw = os.getenv("DEV_IDS", "")
-    result = set()
-    for value in raw.replace(";", ",").split(","):
-        value = value.strip()
-        if value.isdigit():
-            result.add(int(value))
-    return result
+    return parse_ids(DEV_IDS_RAW)
 
 DEV_IDS = load_dev_ids()
 
@@ -246,11 +270,11 @@ def group_moderation_menu(chat_id: int):
 
 def funny_admin_denial():
     return random.choice([
-        "🚫 Доступ запрещён. Ты не админ — кнопки просто делают вид, что тебя не заметили 😎",
-        "🕵️ Проверка админа... 0%... 0%... 0%. Увы, сегодня без админских суперсил.",
-        "🔐 Секретная админская кнопка. Секрет в том, что тебе её нельзя нажимать 😂",
-        "👀 Я бы пустил тебя в админку, но Telegram уже пожаловался на твою наглость.",
-        "🧙 Админская магия не сработала. Нужен статус администратора группы.",
+        "🚫 Доступ запрещён. Ты не админ!",
+        "   Проверка админа... 0%... 0%... 0%. Отказано в доступе!.",
+        "🔐 Секретная админов! Секрет в том, что тебе её нельзя нажимать ",
+        "👀 Я бы пустил тебя в админов, но Telegram уже пожаловался на твою наглость.",
+        " Админская магия не сработала. Нужен статус администратора группы.",
     ])
 
 async def deny_group_admin_click(callback: types.CallbackQuery):
@@ -278,7 +302,7 @@ async def group_admin_command(message: types.Message, state: FSMContext):
         await message.reply("❌ Эта панель доступна только администраторам группы.")
         return
     await state.clear()
-    await message.reply("🛠️ <b>Админка группы</b>\n\nУправляй Sapronem в этой группе. Выдача сапов и глобальные функции находятся только у разработчика.", reply_markup=group_admin_menu(message.chat.id))
+    await message.reply("🛠️ <b>Настройка для администраторов группы</b>\n\nУправляй Sapronem в этой группе. Выдача сапов и глобальные функции находятся только у разработчика.", reply_markup=group_admin_menu(message.chat.id))
 
 @dp.callback_query(F.data.startswith("gadmin_"))
 async def group_admin_callbacks(callback: types.CallbackQuery, state: FSMContext):
@@ -291,7 +315,7 @@ async def group_admin_callbacks(callback: types.CallbackQuery, state: FSMContext
     database.touch_activity(callback.from_user.id, chat_id, count_message=False)
     await callback.answer()
     if action == "gadmin_home":
-        await callback.message.edit_text("🛠️ <b>Админка группы</b>\n\nВыбери действие:", reply_markup=group_admin_menu(chat_id)); return
+        await callback.message.edit_text("🛠️ <b>Настройка для администраторов группы</b>\n\nВыбери действие:", reply_markup=group_admin_menu(chat_id)); return
     if action == "gadmin_compare":
         st=database.admin_group_stats(chat_id)
         await callback.message.answer("📅 <b>Сравнение активности</b>\n\n" f"Текущие данные группы: 👥 {st['members']} · 💬 {st['messages']} · 🔥 {st['active']}\n\n<i>Полная история по периодам будет доступна по мере накопления статистики.</i>",reply_markup=group_admin_menu(chat_id)); return
@@ -312,7 +336,7 @@ async def group_admin_callbacks(callback: types.CallbackQuery, state: FSMContext
         else: lines.append("Пока недостаточно данных.")
         await callback.message.answer("\n".join(lines)); return
     if action == "gadmin_players":
-        await callback.message.answer("👥 <b>Игроки</b>\n\nОтветь командой <code>профиль</code> на сообщение игрока, чтобы открыть его карточку.\n\nДля быстрого просмотра можно использовать <code>топ</code> и <code>сезон</code>."); return
+        await callback.message.answer(" <b>Игроки</b>\n\nОтветь командой <code>профиль</code> на сообщение игрока, чтобы открыть его карточку.\n\nДля быстрого просмотра можно использовать <code>топ</code> и <code>сезон</code>."); return
     if action == "gadmin_log":
         rows=database.admin_action_log(chat_id,15)
         if not rows:
@@ -330,7 +354,7 @@ async def group_admin_callbacks(callback: types.CallbackQuery, state: FSMContext
     if action == "gadmin_season":
         if not group_feature_enabled(chat_id,"seasons"):
             await callback.message.answer("🏆 Сезоны сейчас выключены в настройках группы."); return
-        await callback.message.answer("🏆 <b>Сезон группы</b>\n\nИспользуй <code>сезон</code> для текущего рейтинга. Глобальные сезоны и их награды настраиваются только разработчиком."); return
+        await callback.message.answer("🏆 <b>Сезон группы</b>\n\nИспользуйте <code>сезон</code> для текущего рейтинга. Глобальные сезоны и их награды настраиваются только разработчиком."); return
     if action == "gadmin_announce":
         await state.set_state(GroupAdminForm.ANNOUNCEMENT); await state.update_data(group_chat_id=chat_id)
         await callback.message.answer("📢 <b>Новое объявление</b>\n\nОтправь текст объявления одним сообщением. Оно будет красиво опубликовано в этой группе.\n\nДля отмены: <code>отмена</code>")
@@ -345,7 +369,7 @@ async def group_admin_callbacks(callback: types.CallbackQuery, state: FSMContext
         await state.set_state(GroupAdminForm.TEMPLATE); await state.update_data(group_chat_id=chat_id)
         await callback.message.answer("\n".join(lines)); return
     if action == "gadmin_moderation":
-        await callback.message.edit_text("🛡️ <b>Модерация</b>\n\nВыбери действие и следуй подсказке. Бот должен иметь нужные права администратора.", reply_markup=group_moderation_menu(chat_id)); return
+        await callback.message.edit_text(" <b>Модерация</b>\n\nВыбери действие и следуй подсказке. Бот должен иметь нужные права администратора.", reply_markup=group_moderation_menu(chat_id)); return
     if action == "gadmin_settings":
         await callback.message.answer("⚙️ <b>Настройки группы</b>", reply_markup=group_settings_menu(chat_id)); return
 
@@ -358,10 +382,10 @@ async def group_moderation_callbacks(callback: types.CallbackQuery):
     if not await rights.is_admin(bot, chat_id, callback.from_user.id):
         await deny_group_admin_click(callback); return
     tips={
-        "warn":"⚠️ Ответь на сообщение игрока командой <code>варн</code>.",
-        "mute":"🔇 Ответь на сообщение игрока командой <code>мут 10</code> (минут).",
-        "ban":"🚫 Ответь на сообщение игрока командой <code>бан</code>.",
-        "delete":"🧹 Ответь на сообщение командой <code>удалить</code> или используй обычное удаление сообщения.",
+        "warn":"⚠️ Ответьте на сообщение игрока командой <code>варн</code>.",
+        "mute":"🔇 Ответьте на сообщение игрока командой <code>мут 10</code> (минут).",
+        "ban":"🚫 Ответьте на сообщение игрока командой <code>бан</code>.",
+        "delete":"🧹 Ответьте на сообщение командой <code>удалить</code> или используй обычное удаление сообщения.",
     }
     if action == "home":
         await callback.answer(); await callback.message.edit_text("🛡️ <b>Модерация</b>", reply_markup=group_moderation_menu(chat_id)); return
@@ -392,7 +416,7 @@ async def admin_command(message: types.Message, state: FSMContext):
         await message.answer("❌ Доступ запрещён.")
         return
     await state.clear()
-    await message.answer("🔐 <b>Панель администратора Sapronem</b>\n\nВыбери действие:", reply_markup=admin_menu())
+    await message.answer("🔐 <b>Панель администратора в боте Sapronem</b>\n\nВыбери действие:", reply_markup=admin_menu())
 
 @dp.message(Command("dev"), F.chat.type == "private")
 async def dev_command(message: types.Message, state: FSMContext):
@@ -444,11 +468,11 @@ async def admin_rights_help(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "admin_reload")
 async def admin_reload(callback: types.CallbackQuery):
-    global ADMIN_IDS
-    ADMIN_IDS = load_admin_ids()
     if not is_owner(callback.from_user.id):
         await callback.answer("❌ Нет доступа.", show_alert=True)
         return
+    global ADMIN_IDS
+    ADMIN_IDS = load_admin_ids()
     await callback.answer("✅ Список админов обновлён.", show_alert=True)
 
 @dp.callback_query(F.data.startswith("dev_"))
@@ -547,8 +571,15 @@ async def dev_callbacks(callback: types.CallbackQuery, state: FSMContext):
         await callback.message.answer("\n".join(lines))
     elif action == "dev_backup":
         try:
-            path=database.create_db_backup()
-            await callback.message.answer(f"💾 <b>Резервная копия создана</b>\n\n<code>{html.escape(path)}</code>\n\nТеперь её можно скачать из файловой системы Railway.")
+            path = database.create_db_backup()
+            size_mb = os.path.getsize(path) / (1024 * 1024)
+            caption = (f"💾 <b>Резервная копия создана</b>\n\n"
+                       f"<code>{html.escape(os.path.basename(path))}</code> · {size_mb:.1f} МБ")
+            try:
+                await callback.message.answer_document(FSInputFile(path), caption=caption)
+            except Exception:
+                logger.exception("Не удалось отправить бэкап документом")
+                await callback.message.answer(caption + "\n\n⚠️ Не удалось отправить файлом — он сохранён на диске сервера.")
         except Exception as e:
             await callback.message.answer(f"❌ Не удалось создать бэкап: <code>{html.escape(str(e)[:300])}</code>")
     if action == "dev_admin_online":
@@ -789,23 +820,11 @@ async def admin_callbacks(callback: types.CallbackQuery, state: FSMContext):
             f"👑 Активных VIP: <b>{s['vip']}</b>\n"
             f"⭐ Stars получено: <b>{s['stars']}</b>"
         )
-    elif action in ("admin_global_season", "admin_add_sapy", "admin_remove_sapy", "admin_add_vip", "admin_remove_vip", "admin_payments", "admin_broadcast", "admin_remove_sapy"):
+    elif action in ("admin_global_season", "admin_add_sapy", "admin_remove_sapy", "admin_add_vip", "admin_remove_vip", "admin_payments", "admin_broadcast"):
         await callback.message.answer("🔒 Эта функция доступна только в <code>/dev</code>.")
     elif action == "admin_user":
         await state.set_state(AdminForm.USER_ID)
         await callback.message.answer("👤 Введи Telegram ID пользователя:")
-    elif action in ("admin_add_sapy", "admin_remove_sapy"):
-        await state.update_data(sapy_sign=1 if action == "admin_add_sapy" else -1)
-        await state.set_state(AdminForm.SAPY_ACTION)
-        await callback.message.answer("💎 Выдача сапов: максимум <b>300 💎 в неделю с одного админа</b>.\nВведи: <code>ID пользователя количество</code>\nНапример: <code>123456789 50</code>")
-    elif action == "admin_add_vip":
-        await state.set_state(AdminForm.VIP_USER)
-        await state.update_data(vip_action="add")
-        await callback.message.answer("👑 Введи ID пользователя и количество дней:\n<code>123456789 30</code>")
-    elif action == "admin_remove_vip":
-        await state.set_state(AdminForm.VIP_USER)
-        await state.update_data(vip_action="remove")
-        await callback.message.answer("❌ Введи Telegram ID пользователя:")
     elif action == "admin_add_title":
         await state.set_state(AdminForm.TITLE_ACTION)
         await callback.message.answer("🏷️ Введи через |: <code>ID | Титул</code>\nНапример: <code>123456789 | 🐉 Дракон</code>\n\nВарианты: 👑 Легенда · 🐉 Дракон · 🔥 Огненный · ⚡ Молния · 🌙 Ночной · 💎 Богатей · 🐺 Волк · 🏆 Чемпион")
@@ -968,7 +987,10 @@ async def admin_broadcast(message: types.Message, state: FSMContext):
 @dp.message(DevSearchForm.QUERY)
 async def dev_search_query(message: types.Message, state: FSMContext):
     if not is_developer(message.from_user.id): return
-    q=message.text.strip()
+    q=(message.text or "").strip()
+    if not q:
+        await message.answer("🔎 Введи ID админа, ID группы или слово из действия (или <code>отмена</code>).")
+        return
     if q.lower()=="отмена": await state.clear(); await message.answer("❌ Поиск отменён.", reply_markup=dev_menu()); return
     rows=database.admin_recent_actions_all(100)
     lines=["🔎 <b>Результаты поиска</b>",""]
@@ -984,8 +1006,12 @@ async def dev_search_query(message: types.Message, state: FSMContext):
 async def group_announcement_input(message: types.Message, state: FSMContext):
     data=await state.get_data(); chat_id=int(data.get("group_chat_id",0))
     if not chat_id or not await rights.is_admin(bot,chat_id,message.from_user.id): await state.clear(); return
-    if (message.text or "").strip().lower()=="отмена": await state.clear(); await message.answer("❌ Отменено."); return
-    text=message.text.strip()
+    raw=(message.text or "").strip()
+    if raw.lower()=="отмена": await state.clear(); await message.answer("❌ Отменено."); return
+    if not raw:
+        await message.answer("📢 Отправь текст объявления одним сообщением (или <code>отмена</code>).")
+        return
+    text=raw
     template_name=None
     if text.lower().startswith("шаблон:"):
         parts=text.split("\n",1); first=parts[0].split(":",1)[1].strip(); template_name=first or None; text=parts[1].strip() if len(parts)>1 else ""
@@ -998,7 +1024,10 @@ async def group_announcement_input(message: types.Message, state: FSMContext):
 async def group_template_input(message: types.Message, state: FSMContext):
     data=await state.get_data(); chat_id=int(data.get("group_chat_id",0))
     if (message.text or "").strip().lower()=="отмена": await state.clear(); await message.answer("❌ Отменено."); return
-    raw=message.text.strip()
+    raw=(message.text or "").strip()
+    if not raw:
+        await message.answer("📋 Формат: <code>Название | Текст шаблона</code> (или <code>отмена</code>).")
+        return
     if "|" not in raw:
         await message.answer("Формат: <code>Название | Текст шаблона</code>"); return
     name,text=map(str.strip,raw.split("|",1));
@@ -1070,7 +1099,8 @@ async def cmd_start_private(message: types.Message, state: FSMContext, command: 
             database.add_sapy(saved_referrer, 50)
             database.claim_referral_reward(saved_referrer)
     database.ensure_premium_user(message.from_user.id)
-    mention = f'<a href="tg://user?id={message.from_user.id}">{message.from_user.full_name}</a>'
+    mention = (f'<a href="tg://user?id={message.from_user.id}">'
+               f'{html.escape(message.from_user.full_name)}</a>')
     profile_exists = database.get_profile(message.from_user.id) is not None
     profile_line = "✅ Профиль уже создан." if profile_exists else "👤 Создай профиль — это займёт пару минут."
 
@@ -1090,6 +1120,20 @@ async def cmd_start_private(message: types.Message, state: FSMContext, command: 
     if saved_referrer and saved_referrer != message.from_user.id:
         text += "\n\n🎉 Ты пришёл по приглашению друга!"
     await message.answer(text, reply_markup=private_menu(profile_exists))
+
+
+@dp.message(Command("help"), F.chat.type == "private")
+async def cmd_help_private(message: types.Message):
+    await message.answer(
+        "🎮 <b>Sapronem — краткая справка</b>\n\n"
+        "1️⃣ Создай профиль кнопкой ниже или командой <code>заполнить анкету</code>.\n"
+        "2️⃣ Добавь бота в группу — там доступны ферма, задания, сезоны, кубы и RP.\n"
+        "3️⃣ В ЛС доступны магазин, сапы, VIP, рефералы и профиль.\n\n"
+        "Основные команды: <code>профиль</code>, <code>магазин</code>, <code>сапы</code>, "
+        "<code>вип</code>, <code>достижения</code>, <code>лимит</code> (в группе).\n\n"
+        "Поддержка: напиши боту поддержки Sapronem, если что-то пошло не так.",
+        reply_markup=private_menu(database.get_profile(message.from_user.id) is not None),
+    )
 
 
 @dp.callback_query(F.data == "create_profile")
@@ -1473,7 +1517,7 @@ async def group_event_callback(callback: types.CallbackQuery):
     if callback.message.chat.type in ["group", "supergroup"] and not group_feature_enabled(callback.message.chat.id, "events"):
         await callback.answer("🎉 События отключены администратором.", show_alert=True); return
     event_id, title, desc = database.current_event()
-    await callback.message.answer(f"🎉 <b>{title}</b>\n\n{desc}\n\nСобытие меняется каждую неделю.")
+    await callback.message.answer(f"🎉 <b>{html.escape(title)}</b>\n\n{html.escape(desc)}\n\nСобытие меняется каждую неделю.")
     await callback.answer()
 
 @dp.callback_query(F.data == "group_help")
@@ -1509,7 +1553,7 @@ def build_daily_quest_text(chat_id, user_id):
         status = "✅ Задание выполнено! Напиши <code>задание забрать</code>."
     else:
         status = f"Прогресс: <b>{q['progress']}/{q['target']}</b>"
-    return f"📜 <b>Ежедневное задание</b>\n\n{q['title']}\n{status}\n\n🎁 Награда: <b>50 🪙 + 5 💎</b>"
+    return f"📜 <b>Ежедневное задание</b>\n\n{q['title']}\n{status}\n\n🎁 Награда: <b>75 🪙 + 8 💎</b>"
 
 def build_season_text(chat_id, user_id):
     # Показываем только номер сезона, без технического идентификатора вроде 2026-W34.
@@ -1622,7 +1666,8 @@ async def welcome_new_member(message: types.Message):
                 reply_markup=group_onboarding_menu(),
             )
             continue
-        user_mention = f'<a href="tg://user?id={member.id}">{member.full_name}</a>'
+        user_mention = (f'<a href="tg://user?id={member.id}">'
+                        f'{html.escape(member.full_name)}</a>')
         await message.answer(f"👋 Добро пожаловать, {user_mention}! 🚀")
 
 @dp.message(F.text.lower().strip() == "заполнить анкету")
@@ -1632,16 +1677,21 @@ async def start_profile_form(message: types.Message, state: FSMContext):
 
 @dp.message(ProfileForm.SET_NAME)
 async def process_name(message: types.Message, state: FSMContext):
-    await state.update_data(name=message.text)
+    name = (message.text or "").strip()
+    if not name:
+        await message.answer("📝 Напиши своё имя текстом:")
+        return
+    await state.update_data(name=name[:64])
     await message.answer("⏳ Введите возраст (цифрами):")
     await state.set_state(ProfileForm.SET_AGE)
 
 @dp.message(ProfileForm.SET_AGE)
 async def process_age(message: types.Message, state: FSMContext):
-    if not message.text.isdigit():
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
         await message.answer("❌ Введите возраст только цифрами!")
         return
-    age = int(message.text)
+    age = int(raw)
     if age < 1 or age > 120:
         await message.answer("❌ Укажи реальный возраст от 1 до 120.")
         return
@@ -1651,17 +1701,24 @@ async def process_age(message: types.Message, state: FSMContext):
 
 @dp.message(ProfileForm.SET_CITY)
 async def process_city(message: types.Message, state: FSMContext):
-    city_text = "Не указан" if message.text.strip() == "0" else message.text.strip()
+    raw = (message.text or "").strip()
+    if not raw:
+        await message.answer("🌆 Напиши город или <code>0</code> для пропуска:")
+        return
+    city_text = "Не указан" if raw == "0" else raw[:64]
     await state.update_data(city=city_text)
     await message.answer("✍️ Расскажите немного о себе:")
     await state.set_state(ProfileForm.SET_BIO)
 
 @dp.message(ProfileForm.SET_BIO)
 async def process_bio(message: types.Message, state: FSMContext):
-    bio = message.text.strip()
+    bio = (message.text or "").strip()
+    if not bio:
+        await message.answer("✍️ Напиши пару слов о себе или <code>0</code> для пропуска:")
+        return
     if bio == "0":
         bio = "Не указано"
-    await state.update_data(bio=bio)
+    await state.update_data(bio=bio[:500])
     await message.answer("📸 Отправьте одно фото для анкеты или напишите <code>пропустить</code>:")
     await state.set_state(ProfileForm.SET_PHOTO)
 
@@ -1710,10 +1767,16 @@ async def reputation_vote(message: types.Message):
     target=message.reply_to_message.from_user
     if target.id==message.from_user.id: await message.answer("😄 Сам себе репутацию выдавать нельзя."); return
     delta=1 if message.text.lower().strip()=='+реп' else -1
-    # антиспам: используем существующую таблицу likes как ограничитель для положительной репутации
+    # антиспам: лайки ограничены одной записью на пару пользователей,
+    # а минусы — кулдауном, иначе репутацию можно обнулить за минуту.
     if delta>0:
         ok,_=database.like_player(message.chat.id,message.from_user.id,target.id)
         if not ok: await message.answer("Ты уже оставлял этому игроку положительную репутацию здесь."); return
+    else:
+        left=rate_limit("rep_down", message.from_user.id, message.chat.id, 60)
+        if left:
+            await message.answer(f"⏳ Не так быстро. Попробуй минус репутацию через {left} сек.")
+            return
     val=database.add_reputation(target.id,delta)
     await message.answer(f"⭐ Репутация {html.escape(database.get_display_name(target.id,target.full_name))}: <b>{val}</b> ({delta:+d})")
 
@@ -1895,14 +1958,10 @@ async def handle_messages(message: types.Message):
         if message.chat.type in ["private"]:
             await message.answer("🎲 Кубы доступны только в группах!")
             return
-        current_time = time.time()
-        if user_id in DICE_COOLDOWN:
-            passed = current_time - DICE_COOLDOWN[user_id]
-            if passed < 30:
-                left = round(30 - passed)
-                await message.reply(f"⏳ Подожди еще {left} секунд.")
-                return
-        DICE_COOLDOWN[user_id] = current_time
+        left = rate_limit("dice", user_id, chat_id, 30)
+        if left:
+            await message.reply(f"⏳ Подожди еще {left} секунд.")
+            return
         dice_msg = await message.answer_dice(emoji="🎲")
         score = dice_msg.dice.value
         await asyncio.sleep(2)
@@ -2187,7 +2246,7 @@ async def handle_messages(message: types.Message):
         items = database.get_shop_items()
         lines = ["🛍️ <b>Магазин Sapronem</b>", f"\nБаланс: <b>{database.get_sapy(user_id)} 💎</b>\n"]
         for item_id, name, description, price, item_type in items:
-            lines.append(f"<b>{name}</b> — {price} 💎\n{description}\nID: <code>{item_id}</code>")
+            lines.append(f"<b>{html.escape(name)}</b> — {price} 💎\n{html.escape(description)}\nID: <code>{html.escape(item_id)}</code>")
         lines.append("\nКупить: <code>купить ID</code>")
         lines.append("\n💳 <b>Пополнить сапы за Telegram Stars:</b>")
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
@@ -2201,9 +2260,9 @@ async def handle_messages(message: types.Message):
         item_id = text.split(maxsplit=1)[1].strip()
         ok, result, balance = database.buy_shop_item(user_id, item_id)
         if not ok:
-            await message.answer(f"❌ {result}")
+            await message.answer(f"❌ {html.escape(str(result))}")
             return
-        await message.answer(f"🛍️ <b>Покупка успешна!</b>\n\n{result}\n\nБаланс: <b>{balance} 💎</b>")
+        await message.answer(f"🛍️ <b>Покупка успешна!</b>\n\n{html.escape(str(result))}\n\nБаланс: <b>{balance} 💎</b>")
         return
 
     if text in ["подарить набор", "подарок"]:
@@ -2213,10 +2272,10 @@ async def handle_messages(message: types.Message):
         target_id = message.reply_to_message.from_user.id
         ok, result = database.use_gift_pack(user_id, target_id)
         if not ok:
-            await message.answer(f"❌ {result}")
+            await message.answer(f"❌ {html.escape(str(result))}")
             return
-        target_name = message.reply_to_message.from_user.full_name
-        await message.answer(f"{result}\n\n🎁 Подарок отправлен: <b>{target_name}</b>")
+        target_name = html.escape(message.reply_to_message.from_user.full_name)
+        await message.answer(f"{html.escape(str(result))}\n\n🎁 Подарок отправлен: <b>{target_name}</b>")
         return
 
     # 12.9. УРОВЕНЬ / КОЛЛЕКЦИЯ / МАСТЕРСТВО
@@ -2258,29 +2317,65 @@ async def handle_messages(message: types.Message):
         await message.answer((f"🎁 Подарок отправлен: <b>{html.escape(result)}</b>" if ok else f"❌ {html.escape(result)}")); return
 
     # 12.97. МИНИ-ИГРЫ
+    if text in ["лимит", "лимит мини-игр", "мой лимит"]:
+        if message.chat.type not in ["group","supergroup"]:
+            await message.answer("🎯 Лимит мини-игр можно посмотреть в группе.")
+            return
+        left = database.get_minigame_limit_left(chat_id, user_id)
+        await message.answer(f"🎯 Сегодня в мини-играх можно заработать ещё <b>{left} 🪙</b>.\nЛимит обновится в полночь.")
+        return
     if text.startswith("реакция"):
         if message.chat.type not in ["group","supergroup"]: return
-        started=time.time(); await asyncio.sleep(random.uniform(0.25,0.8)); await message.answer("⚡ ЖМИ: <code>жми</code>");
-        database.add_player_xp(user_id, 5)
+        left=rate_limit("reaction", user_id, chat_id, 15)
+        if left:
+            await message.answer(f"⚡ Подожди {left} сек. перед новой реакцией.")
+            return
+        await asyncio.sleep(random.uniform(0.25,0.8))
+        await message.answer("⚡ ЖМИ: <code>жми</code>")
         return
     if text in ["жми", "мишень"]:
         if message.chat.type not in ["group","supergroup"]: return
-        database.ensure_economy_user(chat_id,user_id); database.add_coins(chat_id,user_id,random.randint(5,15)); database.add_player_xp(user_id,10); database.add_mastery_xp(user_id,"Мини-игры",10)
-        await message.answer("🎯 Попадание! +монеты и XP."); return
+        left=rate_limit("click", user_id, chat_id, 10)
+        if left:
+            await message.answer(f"🎯 Подожди {left} сек.")
+            return
+        database.ensure_economy_user(chat_id,user_id)
+        coins,xp,remaining=database.minigame_claim(chat_id,user_id,random.randint(5,15),10)
+        if not coins:
+            await message.answer("🎯 Дневной лимит мини-игр исчерпан. Возвращайся завтра!")
+            return
+        database.add_mastery_xp(user_id,"Мини-игры",10)
+        await message.answer(f"🎯 Попадание! +{coins} 🪙 и +{xp} XP.\nДо дневного лимита осталось: <b>{remaining} 🪙</b>.")
+        return
     if text.startswith("викторина"):
         if message.chat.type not in ["group","supergroup"]: return
+        left=rate_limit("quiz", user_id, chat_id, 30)
+        if left:
+            await message.answer(f"🧠 Подожди {left} сек. перед новой викториной.")
+            return
         questions=[("Столица Франции?","париж"),("Сколько дней в неделе?","7"),("Какой символ у сапов?","💎")]
-        q,a=random.choice(questions); pending_quizzes[(chat_id,user_id)]=(a,time.time())
-        await message.answer(f"🧠 <b>Викторина</b>\n\n{q}\nОтветь следующим сообщением!")
+        q,a=random.choice(questions)
+        pending_quizzes[(chat_id,user_id)]=(a,time.time()+20)
+        await message.answer(f"🧠 <b>Викторина</b>\n\n{q}\nОтветь в течение 20 секунд!")
         return
-    if (chat_id,user_id) in pending_quizzes and message.chat.type in ["group","supergroup"]:
-        answer=pending_quizzes.pop((chat_id,user_id))[0]
-        if text==answer.lower():
-            database.ensure_economy_user(chat_id,user_id); database.add_coins(chat_id,user_id,25); database.add_player_xp(user_id,20); database.add_mastery_xp(user_id,"Мини-игры",20)
-            await message.answer("🧠 <b>Правильно!</b> +25 🪙 и +20 XP")
-        else:
-            await message.answer("❌ Неправильно. Повезёт в следующий раз!")
-        return
+    quiz=pending_quizzes.get((chat_id,user_id))
+    if quiz and message.chat.type in ["group","supergroup"]:
+        answer,expires_at=quiz
+        pending_quizzes.pop((chat_id,user_id),None)
+        # Просроченный вопрос не должен «съедать» следующую команду —
+        # в этом случае сообщение продолжает обрабатываться обычными хендлерами.
+        if time.time()<=expires_at:
+            if text==answer.lower():
+                database.ensure_economy_user(chat_id,user_id)
+                coins,xp,remaining=database.minigame_claim(chat_id,user_id,25,20)
+                if coins:
+                    database.add_mastery_xp(user_id,"Мини-игры",20)
+                    await message.answer(f"🧠 <b>Правильно!</b> +{coins} 🪙 и +{xp} XP.\nДо дневного лимита: <b>{remaining} 🪙</b>.")
+                else:
+                    await message.answer("🧠 <b>Правильно!</b> Но дневной лимит мини-игр уже исчерпан — награды нет.")
+            else:
+                await message.answer("❌ Неправильно. Повезёт в следующий раз!")
+            return
 
     # 12.98. 1.19: квест-путь, рекорды, наборы коллекции
     if text in ["путь", "квест-путь", "путь новичка"]:
@@ -2319,8 +2414,13 @@ async def handle_messages(message: types.Message):
         sid=text.split(maxsplit=2)[2].strip(); ok,result=database.claim_collection_set(user_id,sid); await message.answer(("🎉 Набор собран! "+result) if ok else "❌ "+result); return
     if text.startswith("угадать") or text.startswith("число"):
         if message.chat.type not in ["group","supergroup"]: return
-        n=random.randint(1,20); pending_quizzes[(chat_id,user_id)]=(str(n),time.time()+20)
-        await message.answer("🎯 Я загадал число от 1 до 20. Напиши число!"); return
+        left=rate_limit("guess", user_id, chat_id, 30)
+        if left:
+            await message.answer(f"🎯 Подожди {left} сек.")
+            return
+        n=random.randint(1,20)
+        pending_quizzes[(chat_id,user_id)]=(str(n),time.time()+20)
+        await message.answer("🎯 Я загадал число от 1 до 20. Напиши число в течение 20 секунд!"); return
 
     # 13. ОГРАНИЧЕНИЕ ЛС
     # Всё, что ниже (топ, ферма, варны, модерация, карма, РП, триггеры) —
@@ -2369,7 +2469,7 @@ async def handle_messages(message: types.Message):
         if not group_feature_enabled(chat_id, "events"):
             await message.answer("🎉 События отключены администратором этой группы."); return
         event_id, title, desc = database.current_event()
-        await message.answer(f"🎉 <b>{title}</b>\n\n{desc}\n\nСобытие меняется каждую неделю.")
+        await message.answer(f"🎉 <b>{html.escape(title)}</b>\n\n{html.escape(desc)}\n\nСобытие меняется каждую неделю.")
         return
 
     # 13. ТОП ВСЕХ (СООБЩЕНИЯ)
@@ -2450,28 +2550,37 @@ async def handle_messages(message: types.Message):
         target_title = database.get_user_title(target.id)
         target_label = f"{target_title} · {target_display}" if target_title else target_display
         t_mention = f'<a href="tg://user?id={target.id}">{html.escape(target_label)}</a>'
+        log_action = None
+        log_details = ""
         try:
             if text.startswith(("бан", "/ban")):
                 await bot.ban_chat_member(chat_id, target.id)
                 await message.answer(f"🔨 Пользователь {t_mention} был забанен!")
+                log_action = "забанил"
             elif text.startswith("разбан"):
                 await bot.unban_chat_member(chat_id, target.id, only_if_banned=True)
                 await message.answer(f"🔓 Пользователь {t_mention} был разбанен!")
+                log_action = "разбанил"
             elif text.startswith(("кик", "/kick")):
                 await bot.ban_chat_member(chat_id, target.id)
                 await bot.unban_chat_member(chat_id, target.id)
                 await message.answer(f"🏃 Пользователь {t_mention} был кикнут!")
+                log_action = "кикнул"
             elif text.startswith(("варн", "пред")):
                 current_warns = database.add_warn(chat_id, target.id)
+                log_action = "варн"
+                log_details = f"{current_warns}/3"
                 if current_warns >= 3:
                     await bot.ban_chat_member(chat_id, target.id)
                     database.reset_warns(chat_id, target.id)
                     await message.answer(f"🔨 {t_mention} получил 3/3 Предупреждений и был забанен!")
+                    log_action = "варн → бан"
                 else:
                     await message.answer(f"⚠️ Варн {t_mention}! Всего: <b>{current_warns}/3</b>")
             elif text.startswith("снять варны"):
                 database.reset_warns(chat_id, target.id)
                 await message.answer(f"✅ С пользователя {t_mention} сняты все варны!")
+                log_action = "снял варны"
             elif text.startswith("размут"):
                 await bot.restrict_chat_member(
                     chat_id=chat_id, user_id=target.id,
@@ -2483,22 +2592,34 @@ async def handle_messages(message: types.Message):
                     )
                 )
                 await message.answer(f"🔊 Пользователь {t_mention} размучен!")
+                log_action = "размутил"
             elif text.startswith("мут"):
-                parts = message.text.split(maxsplit=2)
+                parts = (message.text or "").split(maxsplit=2)
                 duration_str = "5м"
                 reason = ""
                 if len(parts) > 1: duration_str = parts[1].lower()
                 if len(parts) > 2: reason = parts[2]
                 seconds = 300
-                if duration_str.endswith(("м", "m")): seconds = int(duration_str[:-1]) * 60
-                elif duration_str.endswith(("ч", "h")): seconds = int(duration_str[:-1]) * 3600
-                elif duration_str.endswith(("д", "d")): seconds = int(duration_str[:-1]) * 86400
-                elif duration_str.isdigit(): seconds = int(duration_str) * 60
+                try:
+                    if duration_str.endswith(("м", "m")): seconds = int(duration_str[:-1]) * 60
+                    elif duration_str.endswith(("ч", "h")): seconds = int(duration_str[:-1]) * 3600
+                    elif duration_str.endswith(("д", "d")): seconds = int(duration_str[:-1]) * 86400
+                    elif duration_str.isdigit(): seconds = int(duration_str) * 60
+                    elif len(parts) > 1:
+                        raise ValueError("неверный формат длительности")
+                except ValueError:
+                    await message.answer("⏳ Формат: <code>мут 10м причина</code>, <code>мут 2ч</code> или <code>мут 1д</code>.")
+                    return
+                seconds = max(60, min(30 * 86400, seconds))
                 until_date = int(time.time() + seconds)
                 await bot.restrict_chat_member(chat_id=chat_id, user_id=target.id, permissions=types.ChatPermissions(can_send_messages=False), until_date=until_date)
-                reply_msg = f"🔇 Пользователь {t_mention} замучен на <b>{duration_str}</b>."
-                if reason: reply_msg += f"\n📄 Причина: {reason}"
+                reply_msg = f"🔇 Пользователь {t_mention} замучен на <b>{html.escape(duration_str)}</b>."
+                if reason: reply_msg += f"\n📄 Причина: {html.escape(reason)}"
                 await message.answer(reply_msg)
+                log_action = "замутил"
+                log_details = f"{duration_str}" + (f" · {reason[:200]}" if reason else "")
+            if log_action:
+                database.log_admin_action(chat_id, user_id, log_action, target.id, details=log_details)
         except Exception as e:
             logger.exception(f"Ошибка модерации (команда: {text!r}, chat_id: {chat_id}): {e}")
             await message.answer(f"❌ Ошибка. Проверьте права админа у бота.")
@@ -2517,6 +2638,10 @@ async def handle_messages(message: types.Message):
             await message.answer("Нельзя изменять карму самому себе! ❌")
             return
         change = 1 if text in ["+", "плюс", "спасибо"] else -1
+        left = rate_limit(f"karma_{change:+d}", user_id, chat_id, 30)
+        if left:
+            await message.answer(f"⏳ Подожди {left} сек. перед следующей оценкой кармы.")
+            return
         new_val = database.update_karma(chat_id, target.id, change)
         await message.answer(f"📊 Карма пользователя {html.escape(database.get_display_name(target.id, target.full_name))} изменена!\nТекущая карма: <b>{new_val}</b>")
         return
@@ -2543,14 +2668,26 @@ async def handle_messages(message: types.Message):
     # чтобы кастомные триггеры не перекрывали встроенные команды выше)
     trigger_reply = database.get_trigger(chat_id, text)
     if trigger_reply:
-        await message.answer(trigger_reply)
+        # Триггеры создаются админами, но могут содержать «<» и «&» —
+        # экранируем, чтобы не сломать HTML-разметку всего сообщения.
+        await message.answer(html.escape(trigger_reply))
         return
 
 async def main():
+    if not TOKEN:
+        raise RuntimeError("TOKEN не задан: впиши его в config.py")
     database.init_db()
-    await bot.delete_webhook(drop_pending_updates=True)
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+    except TelegramNetworkError:
+        print("[ОШИБКА] Нет соединения с Telegram API. Проверь прокси/VPN в config.py (PROXY) и интернет.")
+        await bot.session.close()
+        return
     print("Бот успешно запущен в модульном режиме!")
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    except TelegramNetworkError:
+        print("[ОШИБКА] Соединение с Telegram API потеряно. Проверь прокси/VPN и попробуй снова.")
 
 if __name__ == "__main__":
     asyncio.run(main())
